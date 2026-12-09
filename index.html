@@ -549,6 +549,36 @@
       );
     };
 
+    // AI estimate (bring-your-own Anthropic key). Stored under a key OUTSIDE the 'patrick-minimal-v12' prefix, so it never ends up in a backup file.
+    const LLM_KEY = 'ft-llm-settings';
+    const llmLoad = () => { try { const s = JSON.parse(localStorage.getItem(LLM_KEY) || 'null'); if (s && typeof s === 'object') return { key: String(s.key || ''), model: String(s.model || 'claude-haiku-5-5') }; } catch {} return { key: '', model: 'claude-haiku-5-5' }; };
+    const resizeImage = (file, max = 1280) => new Promise((res, rej) => {
+      const url = URL.createObjectURL(file), img = new Image();
+      img.onload = () => { const k = Math.min(1, max / Math.max(img.width, img.height)), cv = document.createElement('canvas'); cv.width = Math.round(img.width * k); cv.height = Math.round(img.height * k); cv.getContext('2d').drawImage(img, 0, 0, cv.width, cv.height); URL.revokeObjectURL(url); res(cv.toDataURL('image/jpeg', 0.85).split(',')[1]); };
+      img.onerror = () => { URL.revokeObjectURL(url); rej(new Error('image')); };
+      img.src = url;
+    });
+    const LLM_SYSTEM = 'You estimate the nutrition of food for a calorie and macro tracker. The user describes a meal in words, shows a photo, or both. Split it into separate food items. For each item give an estimated amount in grams (treat ml as g) and the TOTAL kcal, protein, fat and carbohydrates for that amount, not per 100 g. Use the amounts the user states; where none are given, assume a typical portion. Include cooking oil, sauces and spreads that are mentioned or clearly visible. Prefer values for common German products and standard food tables. Reply with JSON only, no prose and no code fences, in exactly this shape: {"items":[{"name":string,"grams":number,"kcal":number,"protein":number,"fat":number,"carbs":number}],"note":string}. Write item names in the language the user used. The note is one short sentence on the main assumptions, or an empty string.';
+    const askLLM = async ({ key, model, text, img }) => {
+      const content = [];
+      if (img) content.push({ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: img } });
+      content.push({ type: 'text', text: text || 'Estimate the nutrition of the food in this photo.' });
+      const ac = new AbortController(), to = setTimeout(() => ac.abort(), 60000);
+      try {
+        const r = await fetch('https://api.anthropic.com/v1/messages', {
+          method: 'POST', signal: ac.signal,
+          headers: { 'content-type': 'application/json', 'x-api-key': key, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' },
+          body: JSON.stringify({ model, max_tokens: 1024, system: LLM_SYSTEM, messages: [{ role: 'user', content }] })
+        });
+        const j = await r.json().catch(() => ({}));
+        if (!r.ok) { const e = new Error((j.error && j.error.message) || `HTTP ${r.status}`); e.status = r.status; throw e; }
+        const out = (j.content || []).filter(b => b.type === 'text').map(b => b.text).join('');
+        const parsed = JSON.parse(out.slice(out.indexOf('{'), out.lastIndexOf('}') + 1));
+        const items = (parsed.items || []).map(x => ({ name: String(x.name || 'Food'), g: nutNum(x.grams), kcal: nutNum(x.kcal), p: nutNum(x.protein), f: nutNum(x.fat), c: nutNum(x.carbs) })).filter(x => x.kcal || x.p || x.f || x.c);
+        return { items, note: String(parsed.note || '') };
+      } finally { clearTimeout(to); }
+    };
+
     const NutritionView = () => {
       const blank = { name: '', mode: 'per100', g: '', kcal: '', p: '', f: '', c: '', save: true };
       const [data, setData] = useState(nutLoad);
@@ -558,8 +588,15 @@
       const [results, setResults] = useState(null);
       const [busy, setBusy] = useState(false);
       const [scanning, setScanning] = useState(false);
+      const [llm, setLlm] = useState(llmLoad);
+      const [aiText, setAiText] = useState('');
+      const [aiImg, setAiImg] = useState(null);
+      const [aiRes, setAiRes] = useState(null);
+      const [aiBusy, setAiBusy] = useState(false);
+      const [aiSettings, setAiSettings] = useState(false);
       const [msg, setMsg] = useState('');
       useEffect(() => { try { localStorage.setItem(NUTRITION_KEY, JSON.stringify(data)); } catch {} }, [data]);
+      useEffect(() => { try { localStorage.setItem(LLM_KEY, JSON.stringify(llm)); } catch {} }, [llm]);
       const set = (k, v) => setForm(s => ({ ...s, [k]: v }));
       const pick = (fd) => setForm({ ...blank, name: fd.name, g: fd.lastG ? String(fd.lastG) : '', kcal: String(fd.kcal), p: String(fd.p), f: String(fd.f), c: String(fd.c), save: false });
       const add = () => {
@@ -601,11 +638,30 @@
         } catch { setMsg('Search failed or timed out. Open Food Facts allows 10 searches per minute, so wait a moment and try again.'); }
         setBusy(false);
       };
+      const ask = async () => {
+        if (!llm.key.trim()) { setAiSettings(true); setMsg('Add your Anthropic API key under AI settings first.'); return; }
+        if (!aiText.trim() && !aiImg) { setMsg('Describe the food or add a photo first.'); return; }
+        setAiBusy(true); setMsg(''); setAiRes(null);
+        try {
+          const r = await askLLM({ key: llm.key.trim(), model: llm.model.trim() || 'claude-haiku-5-5', text: aiText.trim(), img: aiImg });
+          if (r.items.length) setAiRes(r); else setMsg('The AI found no food to estimate. Try describing it differently.');
+        } catch (e) {
+          setMsg(e.status === 401 ? 'The API key was rejected. Check it under AI settings.' : e.status === 429 ? 'Rate limited. Wait a moment and try again.' : e.name === 'AbortError' ? 'The request timed out. Try again.' : e instanceof SyntaxError ? 'The answer could not be read. Try again.' : `AI request failed: ${e.message}`);
+        }
+        setAiBusy(false);
+      };
+      const onPhoto = async (e) => { const f = e.target.files && e.target.files[0]; e.target.value = ''; if (!f) return; try { setAiImg(await resizeImage(f)); } catch { setMsg('Could not read that image.'); } };
+      const logItems = (xs) => setData(d => ({ ...d, log: { ...d.log, [day]: [...(d.log[day] || []), ...xs.map(x => ({ id: Date.now() + Math.random().toString(36).slice(2, 6), name: x.name, g: x.g || null, kcal: x.kcal, p: x.p, f: x.f, c: x.c }))] } }));
+      const dropAi = (x) => setAiRes(r => { const items = r.items.filter(y => y !== x); return items.length ? { ...r, items } : null; });
+      const addAi = (x) => { logItems([x]); dropAi(x); };
+      const editAi = (x) => { setForm({ ...blank, mode: 'total', name: x.name, kcal: String(nr1(x.kcal)), p: String(nr1(x.p)), f: String(nr1(x.f)), c: String(nr1(x.c)), save: false }); dropAi(x); };
+      const addAllAi = () => { logItems(aiRes.items); setAiRes(null); setAiText(''); setAiImg(null); };
       const items = data.log[day] || [], t = nutSum(items), tgt = data.targets, left = tgt.kcal - t.kcal;
       const days = [0, 1, 2, 3, 4, 5, 6].map(i => nutSum(data.log[nutShift(day, -i)] || [])).filter(x => x.kcal > 0);
       const avg = (k) => days.length ? days.reduce((a, x) => a + x[k], 0) / days.length : 0;
       const foods = [...data.foods].sort((a, b) => (b.uses || 0) - (a.uses || 0));
       const muted = { color: 'var(--muted-foreground)' };
+      const strong = { borderColor: 'color-mix(in srgb, var(--foreground) 28%, transparent)' };   // the default outline border is nearly invisible in dark mode
       const per = form.mode === 'per100' ? ' /100 g' : '';
       const field = (k, ph, w) => (<input className={`input ${w || ''}`} inputMode="decimal" placeholder={ph} value={form[k]} onChange={e => set(k, e.target.value)} onKeyDown={e => e.key === 'Enter' && add()} />);
       return (
@@ -634,8 +690,8 @@
             </Card>
             <Card className="p-4 space-y-3">
               <div className="flex gap-2">
-                <Button size="sm" variant={form.mode === 'per100' ? 'primary' : 'outline'} onClick={() => set('mode', 'per100')}>Per 100 g</Button>
-                <Button size="sm" variant={form.mode === 'total' ? 'primary' : 'outline'} onClick={() => set('mode', 'total')}>Total (quick add)</Button>
+                <Button size="sm" variant={form.mode === 'per100' ? 'primary' : 'outline'} style={strong} onClick={() => set('mode', 'per100')}>Per 100 g</Button>
+                <Button size="sm" variant={form.mode === 'total' ? 'primary' : 'outline'} style={strong} onClick={() => set('mode', 'total')}>Total (quick add)</Button>
               </div>
               <input className="input w-full" list="nut-foods" placeholder="Food" value={form.name} onChange={e => { const fd = data.foods.find(x => x.name.toLowerCase() === e.target.value.toLowerCase()); fd ? pick(fd) : set('name', e.target.value); }} />
               <datalist id="nut-foods">{foods.map(x => <option key={x.name} value={x.name} />)}</datalist>
@@ -645,12 +701,12 @@
               </div>
               <div className="flex items-center justify-between gap-2">
                 {form.mode === 'per100' ? <label className="text-sm flex items-center gap-2" style={muted}><input type="checkbox" checked={form.save} onChange={e => set('save', e.target.checked)} />Save to My foods</label> : <span />}
-                <Button onClick={add}><Plus />Add to {day === nutISO(new Date()) ? 'today' : day}</Button>
+                <Button className="gap-2" onClick={add}><Plus />Add to {day === nutISO(new Date()) ? 'today' : day}</Button>
               </div>
-              <Button variant="outline" className="w-full" onClick={() => setScanning(true)}><Camera />Scan barcode with camera</Button>
+              <Button variant="outline" className="w-full gap-2" style={strong} onClick={() => setScanning(true)}><Camera />Scan barcode with camera</Button>
               <div className="flex gap-2">
                 <input className="input flex-1 min-w-0" placeholder="Search the food database" value={q} onChange={e => setQ(e.target.value)} onKeyDown={e => e.key === 'Enter' && search()} />
-                <Button variant="outline" onClick={search} disabled={busy}>{busy ? 'Searching...' : 'Search'}</Button>
+                <Button variant="outline" style={strong} onClick={search} disabled={busy}>{busy ? 'Searching...' : 'Search'}</Button>
               </div>
               {results && results.length > 0 && (
                 <ul className="divide-y max-h-72 overflow-y-auto rounded-md border" style={{ borderColor: 'var(--border)' }}>
@@ -661,6 +717,35 @@
                     </button></li>))}
                 </ul>)}
               {scanning && <BarcodeScanner onCode={(code) => { setScanning(false); byCode(code); }} onClose={() => setScanning(false)} />}
+              <div className="space-y-2 pt-3 border-t" style={{ borderColor: 'var(--border)' }}>
+                <div className="font-semibold text-sm">Ask AI</div>
+                <textarea className="input w-full" rows={2} placeholder="Describe what you ate, e.g. 200 g Skyr, 30 g oats, 1 banana" value={aiText} onChange={e => setAiText(e.target.value)} />
+                <div className="flex flex-wrap items-center gap-2">
+                  <label className="btn-outline inline-flex items-center justify-center gap-2 h-10 px-4 rounded-md text-sm font-medium cursor-pointer" style={strong}><Camera />{aiImg ? 'Photo added' : 'Add photo'}<input type="file" accept="image/*" className="sr-only" onChange={onPhoto} /></label>
+                  {aiImg && <Button variant="ghost" size="sm" onClick={() => setAiImg(null)}>Remove photo</Button>}
+                  <Button className="ml-auto" onClick={ask} disabled={aiBusy}>{aiBusy ? 'Thinking...' : 'Estimate'}</Button>
+                </div>
+                {aiRes && (
+                  <div className="space-y-2">
+                    <ul className="divide-y rounded-md border" style={{ borderColor: 'var(--border)' }}>
+                      {aiRes.items.map((x, i) => (
+                        <li key={i} className="px-3 py-2 flex items-center justify-between gap-2">
+                          <div className="min-w-0"><div className="truncate">{x.name}{x.g ? `, ${nr0(x.g)} g` : ''}</div><div className="text-xs" style={muted}>{nr0(x.kcal)} kcal, P {nr1(x.p)} F {nr1(x.f)} C {nr1(x.c)}</div></div>
+                          <div className="flex gap-2 shrink-0"><Button size="sm" variant="outline" style={strong} onClick={() => editAi(x)}>Edit</Button><Button size="sm" onClick={() => addAi(x)}>Add</Button></div>
+                        </li>))}
+                    </ul>
+                    {aiRes.note && <div className="text-xs" style={muted}>{aiRes.note}</div>}
+                    <div className="text-xs" style={muted}>AI estimates can be off by 20% or more, especially portions, oil and sauces.</div>
+                    <Button className="w-full gap-2" onClick={addAllAi}><Plus />Add all to {day === nutISO(new Date()) ? 'today' : day}</Button>
+                  </div>)}
+                <button className="text-sm underline" style={muted} onClick={() => setAiSettings(s => !s)}>{aiSettings ? 'Hide AI settings' : 'AI settings'}</button>
+                {aiSettings && (
+                  <div className="space-y-2">
+                    <input type="password" autoComplete="off" className="input w-full" placeholder="Anthropic API key (sk-ant-...)" value={llm.key} onChange={e => setLlm(s => ({ ...s, key: e.target.value }))} />
+                    <input type="text" className="input w-full" placeholder="Model" value={llm.model} onChange={e => setLlm(s => ({ ...s, model: e.target.value }))} />
+                    <div className="text-xs" style={muted}>The key stays in this browser and is not included in backups. Requests go straight from this page to api.anthropic.com and are billed to your API account. Use a separate key with a low spend limit.</div>
+                  </div>)}
+              </div>
               {msg && <div className="text-sm" role="status" style={muted}>{msg}</div>}
             </Card>
           </div>
